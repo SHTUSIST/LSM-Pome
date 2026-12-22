@@ -1639,8 +1639,17 @@ static void PomeInitUringsOnce(const DBOptions& db_options) {
      * FIX(with bug#3): 4 -> 16 log rings. The fixed allocator now WAITS for a
      * free ring instead of corrupting a busy one, so give enough rings that
      * memtable switches rarely have to wait (each ring is depth-1, memory cost
-     * is negligible). */
-    urings.init_queues(512, 16, 128,1);
+     * is negligible).
+     * FIX(fd-exhaustion): the number of compaction rings was hard-coded to 512.
+     * Every ring holds one file descriptor, so opening a DB took 512 + 16 fds
+     * before any data file was opened; under the default limit of 1024 a DB
+     * with a few hundred SST files failed with "Too many open files" and the
+     * error path aborted. At most max_background_jobs compactions run at once,
+     * so size the pool from that (4 per job, clamped to [32, 512]). */
+    const int bg_jobs = std::max(db_options.max_background_jobs, 1);
+    const uint16_t compaction_rings =
+        static_cast<uint16_t>(std::min(512, std::max(32, bg_jobs * 4)));
+    urings.init_queues(compaction_rings, 16, 128, 1);
     urings.setUpArray(5);
   }
 }

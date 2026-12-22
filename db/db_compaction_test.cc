@@ -10,6 +10,8 @@
 #include <tuple>
 #include <dirent.h>
 
+#include <cstring>
+
 #include "db/blob/blob_index.h"
 #include "db/db_test_util.h"
 #include "env/mock_env.h"
@@ -1108,6 +1110,25 @@ void PomeFillAndFlush(DBTestBase* t, int cf, int n) {
   }
   ASSERT_OK(cf == 0 ? t->Flush() : t->Flush(cf));
 }
+
+// Number of io_uring instances (each ring holds one fd) open in this process.
+int PomeCountIoUringFds() {
+  int n = 0;
+  DIR* d = opendir("/proc/self/fd");
+  if (d == nullptr) return -1;
+  struct dirent* e;
+  while ((e = readdir(d)) != nullptr) {
+    char path[512], target[512];
+    snprintf(path, sizeof(path), "/proc/self/fd/%s", e->d_name);
+    ssize_t len = readlink(path, target, sizeof(target) - 1);
+    if (len > 0) {
+      target[len] = '\0';
+      if (strstr(target, "io_uring") != nullptr) ++n;
+    }
+  }
+  closedir(d);
+  return n;
+}
 }  // namespace
 
 // Dropping one column family must not tear down the process-wide Pome
@@ -1168,6 +1189,31 @@ TEST_F(DBCompactionTest, PomeCloseReleasesFds) {
       ASSERT_LE(now, base + 2) << "round " << round;
     }
   }
+}
+
+// Opening a DB must not spend most of the process fd budget on io_uring
+// rings. Each ring holds one fd; the original code always created 512
+// compaction rings plus 16 log rings, so under the default limit of 1024 fds
+// a DB with a few hundred SST files failed with "Too many open files".
+// The number of compaction rings now follows max_background_jobs (4 per job,
+// at least 32, at most 512).
+TEST_F(DBCompactionTest, PomeOpenRingCountFollowsBackgroundJobs) {
+  Close();  // last ColumnFamilyData gone: the process-wide rings are freed
+  // Rings not owned by Pome (e.g. RocksDB's thread-local read ring) are
+  // excluded by measuring from here.
+  const int base = PomeCountIoUringFds();
+  ASSERT_GE(base, 0);
+  Options options = CurrentOptions();
+  options.max_background_jobs = 2;
+  DestroyAndReopen(options);
+  const int rings = PomeCountIoUringFds() - base;
+  // 32 compaction rings (floor of 4 * 2) + 16 log rings.
+  ASSERT_GT(rings, 0);
+  ASSERT_LE(rings, 32 + 16);
+  Close();
+  options.max_background_jobs = 64;
+  DestroyAndReopen(options);
+  ASSERT_LE(PomeCountIoUringFds() - base, 4 * 64 + 16);
 }
 
 TEST_F(DBCompactionTest, UserKeyCrossFile1) {

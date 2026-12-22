@@ -356,19 +356,27 @@ size_t Urings::ReapFinishedQueues()
   if (!this->init || this->compaction_urings == nullptr) return 0;
   size_t n = 0;
   const uint16_t size = this->compaction_queue_size;
+  auto reapable = [](struct uring_queue* q) {
+    return q->running.load(std::memory_order_acquire) &&
+           q->job_finished.load(std::memory_order_acquire) &&
+           !q->sync_failed.load(std::memory_order_acquire) &&
+           q->sync_count != 0 &&
+           io_uring_cq_ready(&q->uring) >= q->sync_count;
+  };
   for (uint16_t i = 0; i < size; ++i)
   {
     struct uring_queue* q = this->compaction_urings[i];
     if (q == nullptr) continue;
-    if (!q->running.load(std::memory_order_acquire)) continue;
-    if (!q->job_finished.load(std::memory_order_acquire)) continue;
-    if (q->sync_failed.load(std::memory_order_acquire)) continue;
-    if (q->sync_count == 0) continue;
-    if (io_uring_cq_ready(&q->uring) < q->sync_count) continue;
-    {
-      std::lock_guard<std::mutex> lk(this->mtx);
-      this->wait_for_queue(q);
-    }
+    if (!reapable(q)) continue;  // cheap unlocked filter
+    std::lock_guard<std::mutex> lk(this->mtx);
+    // Re-check under urings.mtx. Between the unlocked check and here the
+    // queue may have been released and claimed by a new job that has set
+    // producer_done but is still recording its inputs in store_filenumber;
+    // reaping it then would free the queue under that job. A queue whose
+    // job_finished is set cannot be released or claimed while urings.mtx is
+    // held (both wait_for_queue and the reclaim path run under it).
+    if (!reapable(q)) continue;
+    this->wait_for_queue(q);
     n += 1;
   }
   return n;

@@ -8,6 +8,7 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #include <tuple>
+#include <dirent.h>
 
 #include "db/blob/blob_index.h"
 #include "db/db_test_util.h"
@@ -26,6 +27,7 @@
 #include "utilities/fault_injection_fs.h"
 
 namespace ROCKSDB_NAMESPACE {
+extern Urings urings;
 
 // SYNC_POINT is not supported in released Windows mode.
 #if !defined(ROCKSDB_LITE)
@@ -926,6 +928,246 @@ TEST_F(DBCompactionTest, MinorCompactionsHappen) {
       ASSERT_EQ(Key(i) + std::string(1000, 'v'), Get(1, Key(i)));
     }
   } while (ChangeCompactOptions());
+}
+
+// ---- Pome I/O rate controller (POME_RC_MODE=paper) at DB level ----
+namespace {
+class PomeRcDbGuard {
+ public:
+  PomeRcDbGuard() : rc_(urings.rc) {}
+  ~PomeRcDbGuard() { urings.rc = rc_; }
+
+ private:
+  PomeRcConfig rc_;
+};
+
+// DBTestBase opens through the column-family DB::Open. That path now also
+// initialises the Pome queues (PomeInitUringsOnce); this helper is kept so the
+// tests do not depend on test order.
+void PomeRcEnsureUrings() {
+  if (!urings.init) {
+    urings.init_queues(32, 16, 128, 1);
+    urings.setUpArray(5);
+  }
+}
+
+Options PomeRcSmallOptions(Options options) {
+  options.create_if_missing = true;
+  options.compression = kNoCompression;
+  options.write_buffer_size = 64 << 10;
+  options.max_write_buffer_number = 2;
+  options.target_file_size_base = 64 << 10;
+  options.max_bytes_for_level_base = 256 << 10;
+  options.max_bytes_for_level_multiplier = 4;
+  options.level_compaction_dynamic_level_bytes = false;
+  options.level0_file_num_compaction_trigger = 2;
+  options.level0_slowdown_writes_trigger = 8;
+  options.level0_stop_writes_trigger = 12;
+  options.soft_pending_compaction_bytes_limit = 1 << 20;
+  options.hard_pending_compaction_bytes_limit = 1 << 20;
+  options.max_background_jobs = 4;
+  return options;
+}
+
+// Writes n 1 KB values with no_slowdown and retries; returns false if writes
+// stay blocked for longer than 'deadline_s'.
+bool PomeRcWriteAll(DB* db, int n, int deadline_s) {
+  Random rnd(301);
+  WriteOptions wo;
+  wo.no_slowdown = true;
+  for (int i = 0; i < n; ++i) {
+    const std::string key =
+        DBTestBase::Key(static_cast<int>(rnd.Uniform(n * 4)));
+    const std::string val = rnd.RandomString(1000);
+    const auto t0 = std::chrono::steady_clock::now();
+    for (;;) {
+      Status s = db->Put(wo, key, val);
+      if (s.ok()) break;
+      if (!s.IsIncomplete()) {
+        fprintf(stderr, "PomeRcWriteAll: Put #%d failed: %s\n", i,
+                s.ToString().c_str());
+        return false;
+      }
+      if (std::chrono::steady_clock::now() - t0 >
+          std::chrono::seconds(deadline_s)) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  return true;
+}
+}  // namespace
+
+// Maximum throttle (k_cong pinned at K=3) with soft = hard pending-bytes
+// limit: the debt cap must lift the throttle before the limit, so a write
+// loop always completes (the original gate could hold a stop forever). Also
+// exercises the periodic tick and its unregistration at close.
+TEST_F(DBCompactionTest, PomeRcPaperForceKWritesComplete) {
+  PomeRcDbGuard guard;
+  PomeRcEnsureUrings();
+  Options options = PomeRcSmallOptions(CurrentOptions());
+  DestroyAndReopen(options);
+  urings.rc = PomeRcConfig();
+  urings.rc.mode = kPomeRcPaper;
+  urings.rc.K = 3;
+  urings.rc.force_k = 3;
+  // Apply the pinned step right away instead of waiting for the first
+  // controller ticks (the first tick only takes snapshots), so the write loop
+  // runs fully throttled from its first Put.
+  static_cast<ColumnFamilyHandleImpl*>(db_->DefaultColumnFamily())
+      ->cfd()
+      ->compaction_picker()
+      ->set_pome_k_cong(3);
+  ASSERT_TRUE(PomeRcWriteAll(db_, 20000, 60));
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  // Let the 1 s periodic tick run at least once before close.
+  env_->SleepForMicroseconds(1500000);
+  Close();
+}
+
+// Ablation: the same run without the debt cap (POME_RC_NO_CAP=1) and with the
+// base level throttled as hard as the rest (POME_RC_BASE_KMAX=3) stalls for
+// good, showing that the cap is what removes the deadlock.
+TEST_F(DBCompactionTest, PomeRcNoCapStalls) {
+  PomeRcDbGuard guard;
+  PomeRcEnsureUrings();
+  Options options = PomeRcSmallOptions(CurrentOptions());
+  DestroyAndReopen(options);
+  urings.rc = PomeRcConfig();
+  urings.rc.mode = kPomeRcPaper;
+  urings.rc.K = 3;
+  urings.rc.force_k = 3;
+  urings.rc.no_cap = true;
+  urings.rc.base_kmax = 3;
+  // Apply the pinned step right away instead of waiting for the first
+  // controller ticks (the first tick only takes snapshots), so the write loop
+  // runs fully throttled from its first Put.
+  static_cast<ColumnFamilyHandleImpl*>(db_->DefaultColumnFamily())
+      ->cfd()
+      ->compaction_picker()
+      ->set_pome_k_cong(3);
+  ASSERT_FALSE(PomeRcWriteAll(db_, 20000, 15));
+  // Release the throttle so close does not wait on a stuck write path.
+  urings.rc.no_cap = false;
+  urings.rc.force_k = 0;
+  urings.rc.base_kmax = 1;
+  Close();
+}
+
+// The compaction-pending property must not change controller state
+// (the original gate changed its threshold on every read).
+TEST_F(DBCompactionTest, PomeRcPendingPropertyIsPure) {
+  PomeRcDbGuard guard;
+  PomeRcEnsureUrings();
+  Options options = PomeRcSmallOptions(CurrentOptions());
+  DestroyAndReopen(options);
+  urings.rc = PomeRcConfig();
+  urings.rc.mode = kPomeRcPaper;
+  ASSERT_TRUE(PomeRcWriteAll(db_, 2000, 60));
+  uint64_t first = 0;
+  ASSERT_TRUE(
+      db_->GetIntProperty(DB::Properties::kCompactionPending, &first));
+  for (int i = 0; i < 100; ++i) {
+    uint64_t v = 0;
+    ASSERT_TRUE(db_->GetIntProperty(DB::Properties::kCompactionPending, &v));
+    ASSERT_EQ(v, first);
+  }
+  Close();
+}
+
+// ---- Pome: queue teardown and fd release (TODO.9 / TODO.10) ----
+namespace {
+int PomeCountOpenFds() {
+  int n = 0;
+  DIR* d = opendir("/proc/self/fd");
+  if (d == nullptr) return -1;
+  while (readdir(d) != nullptr) n++;
+  closedir(d);
+  return n;
+}
+Options PomeSmallFlushOptions(Options options) {
+  options.create_if_missing = true;
+  options.compression = kNoCompression;
+  options.write_buffer_size = 64 << 10;
+  options.target_file_size_base = 64 << 10;
+  options.max_bytes_for_level_base = 256 << 10;
+  options.level0_file_num_compaction_trigger = 2;
+  return options;
+}
+void PomeFillAndFlush(DBTestBase* t, int cf, int n) {
+  Random rnd(301);
+  for (int i = 0; i < n; ++i) {
+    const std::string k =
+        DBTestBase::Key(static_cast<int>(rnd.Uniform(n * 2)));
+    if (cf == 0) {
+      ASSERT_OK(t->Put(k, rnd.RandomString(1000)));  // default CF, no handles_
+    } else {
+      ASSERT_OK(t->Put(cf, k, rnd.RandomString(1000)));
+    }
+  }
+  ASSERT_OK(cf == 0 ? t->Flush() : t->Flush(cf));
+}
+}  // namespace
+
+// Dropping one column family must not tear down the process-wide Pome
+// compaction queues: compactions of the remaining column families keep
+// running (the original ~ColumnFamilyData called urings.clear_all and the
+// next compaction divided by a zero queue count).
+TEST_F(DBCompactionTest, PomeDropColumnFamilyKeepsQueues) {
+  Options options = PomeSmallFlushOptions(CurrentOptions());
+  CreateAndReopenWithCF({"one", "two"}, options);
+  PomeFillAndFlush(this, 2, 500);
+  ASSERT_OK(db_->DropColumnFamily(handles_[2]));
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(handles_[2]));
+  handles_.pop_back();
+  for (int r = 0; r < 4; ++r) {
+    PomeFillAndFlush(this, 1, 500);
+  }
+  ASSERT_OK(db_->CompactRange(CompactRangeOptions(), handles_[1], nullptr,
+                              nullptr));
+  ASSERT_OK(dbfull()->TEST_WaitForCompact());
+  ASSERT_GT(NumTableFilesAtLevel(0, 1) + NumTableFilesAtLevel(1, 1) +
+                NumTableFilesAtLevel(2, 1),
+            0);
+}
+
+// Closing a DB must release every file descriptor Pome kept for deferred
+// fsyncs: repeated open / compact / close cycles must not grow the number of
+// open fds (the original teardown exited the rings without closing them).
+TEST_F(DBCompactionTest, PomeCloseReleasesFds) {
+  Options options = PomeSmallFlushOptions(CurrentOptions());
+  int base = -1;
+  for (int round = 0; round < 5; ++round) {
+    DestroyAndReopen(options);
+    for (int r = 0; r < 4; ++r) {
+      PomeFillAndFlush(this, 0, 500);
+    }
+    ASSERT_OK(db_->CompactRange(CompactRangeOptions(), nullptr, nullptr));
+    ASSERT_OK(dbfull()->TEST_WaitForCompact());
+    Close();
+    const int now = PomeCountOpenFds();
+    if (round == 0) {
+      base = now;
+    } else {
+      if (now > base + 2) {
+        // Report what is still open, to make a failure self-explaining.
+        DIR* d = opendir("/proc/self/fd");
+        struct dirent* e;
+        while (d != nullptr && (e = readdir(d)) != nullptr) {
+          char path[512], target[512];
+          snprintf(path, sizeof(path), "/proc/self/fd/%s", e->d_name);
+          ssize_t len = readlink(path, target, sizeof(target) - 1);
+          if (len > 0) {
+            target[len] = '\0';
+            fprintf(stderr, "open fd %s -> %s\n", e->d_name, target);
+          }
+        }
+        if (d != nullptr) closedir(d);
+      }
+      ASSERT_LE(now, base + 2) << "round " << round;
+    }
+  }
 }
 
 TEST_F(DBCompactionTest, UserKeyCrossFile1) {

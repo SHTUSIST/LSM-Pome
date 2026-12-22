@@ -1627,6 +1627,24 @@ Status DBImpl::WriteLevel0TableForRecovery(int job_id, ColumnFamilyData* cfd,
   return s;
 }
 
+// Pome: set up the io_uring queues once per process. Called from both
+// DB::Open overloads. FIX: it used to run only in DB::Open(const Options&),
+// so a DB opened through the column-family DB::Open never initialised the
+// queues and the first compaction died with SIGFPE in
+// Urings::get_empty_element (modulo by a zero queue count).
+static void PomeInitUringsOnce(const DBOptions& db_options) {
+  if(LIBURING_USE && !urings.init)
+  {
+    /* Init all queues.
+     * FIX(with bug#3): 4 -> 16 log rings. The fixed allocator now WAITS for a
+     * free ring instead of corrupting a busy one, so give enough rings that
+     * memtable switches rarely have to wait (each ring is depth-1, memory cost
+     * is negligible). */
+    urings.init_queues(512, 16, 128,1);
+    urings.setUpArray(5);
+  }
+}
+
 Status DB::Open(const Options& options, const std::string& dbname, DB** dbptr) {
   DBOptions db_options(options);
   ColumnFamilyOptions cf_options(options);
@@ -1642,16 +1660,7 @@ Status DB::Open(const Options& options, const std::string& dbname, DB** dbptr) {
   // zl: Initialization, initialize the uring only when it should be used and not init.
   // LIBURING_USE now is #define LIBURING_USE true, future it should be made as a option. 
 
-  if(LIBURING_USE && !urings.init)
-  {
-    /* Init all queues.
-     * FIX(with bug#3): 4 -> 16 log rings. The fixed allocator now WAITS for a
-     * free ring instead of corrupting a busy one, so give enough rings that
-     * memtable switches rarely have to wait (each ring is depth-1, memory cost
-     * is negligible). */
-    urings.init_queues(512, 16, 128,1);
-    urings.setUpArray(5);
-  }
+  PomeInitUringsOnce(db_options);
   Status s = DB::Open(db_options, dbname, column_families, &handles, dbptr);
   if (s.ok()) {
     if (db_options.persist_stats_to_disk) {
@@ -1807,6 +1816,12 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
   *dbptr = nullptr;
   assert(handles);
   handles->clear();
+
+  PomeInitUringsOnce(db_options);
+
+  // Pome I/O rate controller: read POME_RC_* once per process (also done in
+  // Urings::init_queues; whichever comes first wins, later calls are no-ops).
+  urings.InitRateCtl();
 
   size_t max_write_buffer_size = 0;
   for (auto cf : column_families) {
